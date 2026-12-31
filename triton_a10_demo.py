@@ -58,13 +58,15 @@ def vector_add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 # 算子 2: 逐行 Softmax（带自动调优，针对 A10 搜索最优配置）
 # ============================================================
 
+# 注意：不要在 kernel 签名里声明 num_warps / num_stages，
+# 它们是启动参数，由 Triton 的 launcher 自动处理（老版本声明了会报
+# duplicate argument 'num_stages' 的 SyntaxError）。
 @triton.jit
 def softmax_kernel(
     x_ptr, y_ptr,
     n_cols,
     x_row_stride, y_row_stride,
     BLOCK_SIZE: tl.constexpr,   # 覆盖整行的块大小（2 的幂）
-    num_stages: tl.constexpr,   # 软件流水线级数（Ampere 适合 2~4）
 ):
     row = tl.program_id(axis=0)
     col_offsets = tl.arange(0, BLOCK_SIZE)
@@ -93,25 +95,16 @@ def softmax(x: torch.Tensor) -> torch.Tensor:
     # Triton 自动把 BLOCK_SIZE 向上取整到 2 的幂
     BLOCK_SIZE = triton.next_power_of_2(max(n_cols, 16))
 
-    # 自动调优: 让 Triton 在 A10 上实测选出最快的 num_warps / num_stages
-    @triton.autotune(
-        configs=[
-            triton.Config({'num_warps': 4, 'num_stages': 2}),
-            triton.Config({'num_warps': 8, 'num_stages': 2}),
-            triton.Config({'num_warps': 8, 'num_stages': 3}),
-            triton.Config({'num_warps': 16, 'num_stages': 2}),
-        ],
-        key=['n_cols'],   # n_cols 变化时重新调优
+    # 老版本 Triton（2.0.x，Python 3.8 环境）兼容的启动方式：
+    # num_warps / num_stages 直接作为启动参数传入。
+    # A10 (Ampere) 上 num_stages=2~3 的软件流水线效果最好。
+    softmax_kernel[(n_rows,)](
+        x, y, n_cols,
+        x.stride(0), y.stride(0),
+        BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=8,
+        num_stages=2,
     )
-    def launch(grid_rows, x, y, n_cols, xs, ys, BLOCK):
-        softmax_kernel[(grid_rows,)](
-            x, y, n_cols, xs, ys,
-            BLOCK_SIZE=BLOCK,
-            num_warps=launch.num_warps,     # 由 autotune 注入
-            num_stages=launch.num_stages,
-        )
-
-    launch(n_rows, x, y, n_cols, x.stride(0), y.stride(0), BLOCK_SIZE)
     return y
 
 
@@ -123,7 +116,8 @@ def main():
     assert torch.cuda.is_available(), "未检测到 CUDA GPU"
     device = "cuda"
     print(f"GPU: {torch.cuda.get_device_name(0)}")
-    print(f"Compute Capability: {torch.cuda.get_device_capability(0)}\n")
+    print(f"Compute Capability: {torch.cuda.get_device_capability(0)}")
+    print(f"Triton Version: {triton.__version__}\n")
 
     # ---- 测试向量加法 ----
     n = 10_000_000
