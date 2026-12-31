@@ -18,7 +18,7 @@
    - 使用越界掩码（mask）保证当 `n` 不是块大小整数倍时的内存安全
 2. **softmax** —— 逐行 softmax（大模型推理中的常见模式）
    - 一次性载入整行，采用数值稳定写法（减去最大值防止指数溢出）
-   - 使用 `triton.autotune` 针对 A10 实测搜索最优的 `num_warps` / `num_stages`
+   - 使用固定启动参数 `num_warps=8`、`num_stages=2`（A10 / Ampere 上软件流水线的优选配置），并兼容老版 Triton 2.0.x：不在 kernel 签名里声明 `num_warps` / `num_stages`，避免老版本报 `duplicate argument` 的 SyntaxError
    - `BLOCK_SIZE` 按 A10 共享内存上限自动取 2 的幂（FP32 每行最大约 24000 列）
 
 ## 环境要求
